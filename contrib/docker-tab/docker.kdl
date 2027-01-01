@@ -1,0 +1,11 @@
+layout {
+    pane size=1 borderless=true {
+        plugin location="zellij:tab-bar"
+    }
+    pane name="Docker" {
+        plugin location="file:~/.config/zellij/plugins/docker-tab.wasm"
+    }
+    pane size=1 borderless=true {
+        plugin location="zellij:status-bar"
+    }
+}
