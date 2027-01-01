@@ -1,0 +1,559 @@
+#!/usr/bin/env bash
+# zellij-guard: keep a remote host reachable over SSH while heavy work runs in Zellij.
+#
+# Pane shells run inside one capped systemd user slice. sshd, the Zellij server and this
+# dashboard stay outside of it, so they keep the CPU, RAM and IO the slice may not take.
+#
+# The limits live in systemd itself (`systemctl --user set-property`): there is no second
+# config file, they apply to running panes at once, and they survive a reboot.
+
+set -u
+export LC_ALL=C
+
+readonly SLICE=zellij-work.slice
+readonly MIB=1048576
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+STATE_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/zellij-guard
+EVENTS=$STATE_DIR/events.log
+
+die() { printf 'zellij-guard: %s\n' "$*" >&2; exit 1; }
+
+# ---------------------------------------------------------------- pane shell
+
+# Runs as Zellij's `default_shell`. It must always end in a shell: a guard that stops panes
+# from opening is worse than no guard.
+pane_shell() {
+    unset LC_ALL
+    local shell=${ZELLIJ_GUARD_SHELL:-${SHELL:-/bin/sh}} why=""
+    [[ $(readlink -f "$shell") == "$SELF" ]] && shell=/bin/bash
+    export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$UID}
+
+    if [[ ! -e /var/lib/systemd/linger/$(id -un) ]]; then
+        # Without lingering, systemd stops the user manager at logout, and with it every
+        # guarded pane: exactly what Zellij is meant to prevent.
+        why="lingering is off (run: zellij-guard install)"
+    elif ! timeout 5 systemd-run --user --scope --quiet --collect --slice="$SLICE" true 2>/dev/null; then
+        why="the systemd user manager did not answer"
+    fi
+    if [[ -n $why ]]; then
+        printf '\e[33mzellij-guard: this pane is NOT limited: %s\e[0m\n' "$why" >&2
+        exec "$shell"
+    fi
+
+    # Where supported (systemd 253+), an OOM kill takes the greedy process, not the whole pane.
+    local version oom=()
+    version=$(systemctl --version | awk 'NR == 1 { print int($2) }')
+    ((version >= 253)) && oom=(-p OOMPolicy=continue)
+
+    # Zellij saves a pane as "the default shell" only if its command line is exactly the
+    # configured default_shell. Without this name, a resurrected pane would run the shell
+    # directly, outside of the guard. Busybox picks its applet by name, so leave it alone.
+    local name=$0
+    [[ $(readlink -f "$shell") == *busybox* ]] && name=$shell
+    exec systemd-run --user --scope --quiet --collect --slice="$SLICE" "${oom[@]}" -- \
+        bash -c 'exec -a "$0" "$1"' "$name" "$shell"
+}
+
+# ------------------------------------------------------------------- limits
+
+# Every value is an integer; 0 means "no limit".
+#   MEM, SWAP: MiB    CPU: percent of the whole host    IOW: weight, 1-100
+#   IOR, IOB: MiB/s read and write                      TASKS: processes and threads
+declare -A LIM
+readonly ROWS=(MEM SWAP CPU IOW IOR IOB TASKS)
+declare -rA LABEL=(
+    [MEM]="RAM max" [SWAP]="Swap max" [CPU]="CPU max" [IOW]="IO weight"
+    [IOR]="Disk read max" [IOB]="Disk write max" [TASKS]="Tasks max"
+)
+
+host_facts() {
+    local key value _
+    while read -r key value _; do
+        [[ $key == MemTotal: ]] && RAM_MIB=$((value / 1024))
+        [[ $key == SwapTotal: ]] && SWAP_MIB=$((value / 1024))
+    done </proc/meminfo
+    NCPU=$(getconf _NPROCESSORS_ONLN)
+}
+
+# Leave the system 20% of RAM (at least 768 MiB, at most 4 GiB, never over half), and a
+# CPU share of at least half a core.
+default_limits() {
+    local reserve=$((RAM_MIB / 5))
+    ((reserve < 768)) && reserve=768
+    ((reserve > 4096)) && reserve=4096
+    ((reserve > RAM_MIB / 2)) && reserve=$((RAM_MIB / 2))
+    LIM[MEM]=$((RAM_MIB - reserve))
+    LIM[SWAP]=$((SWAP_MIB / 4))
+    LIM[CPU]=$((100 - 50 / NCPU))
+    ((LIM[CPU] > 90)) && LIM[CPU]=90
+    LIM[IOW]=20
+    LIM[IOR]=0
+    LIM[IOB]=0
+    LIM[TASKS]=4096
+}
+
+ctl() { timeout 10 systemctl --user "$@"; }
+
+apply_limit() {
+    local key=$1 v=${LIM[$1]}
+    case $key in
+        # No MemoryHigh: an oversized job then hovers just below MemoryMax, stalling every guarded
+        # pane for as long as it runs. At MemoryMax the kernel kills the biggest process instead.
+        MEM) if ((v)); then ctl set-property "$SLICE" MemoryMax=${v}M
+             else ctl set-property "$SLICE" MemoryMax=infinity; fi ;;
+        # No swap device: 0 would read as "no limit", so there is nothing to set.
+        SWAP) if ((v)); then ctl set-property "$SLICE" MemorySwapMax=${v}M
+              else ctl set-property "$SLICE" MemorySwapMax=infinity; fi ;;
+        CPU) if ((v)); then ctl set-property "$SLICE" CPUQuota=$((v * NCPU))%
+             else ctl set-property "$SLICE" CPUQuota=; fi ;;
+        IOW) ctl set-property "$SLICE" IOWeight=$((v ? v : 100)) ;;
+        IOR) if ((v)); then ctl set-property "$SLICE" IOReadBandwidthMax= IOReadBandwidthMax="$HOME $((v * MIB))"
+             else ctl set-property "$SLICE" IOReadBandwidthMax=; fi ;;
+        IOB) if ((v)); then ctl set-property "$SLICE" IOWriteBandwidthMax= IOWriteBandwidthMax="$HOME $((v * MIB))"
+             else ctl set-property "$SLICE" IOWriteBandwidthMax=; fi ;;
+        TASKS) ctl set-property "$SLICE" TasksMax=$((v ? v : 4194304)) ;;
+    esac
+}
+
+bytes_to_mib() { [[ $1 =~ ^[0-9]+$ && ${#1} -lt 19 ]] && echo $(($1 / MIB)) || echo 0; }
+
+# What systemd has been told to enforce. Whether the kernel does is `enforced`'s job.
+read_limits() {
+    local name value
+    while IFS='=' read -r name value; do
+        case $name in
+            MemoryMax) LIM[MEM]=$(bytes_to_mib "$value") ;;
+            MemorySwapMax) LIM[SWAP]=$(bytes_to_mib "$value") ;;
+            CPUQuotaPerSecUSec) LIM[CPU]=$(cpu_percent "$value") ;;
+            IOWeight) [[ $value =~ ^[0-9]{1,5}$ ]] && LIM[IOW]=$value || LIM[IOW]=0 ;;
+            IOReadBandwidthMax) LIM[IOR]=$(bandwidth_mib "$value") ;;
+            IOWriteBandwidthMax) LIM[IOB]=$(bandwidth_mib "$value") ;;
+            TasksMax) [[ $value =~ ^[0-9]{1,6}$ ]] && LIM[TASKS]=$value || LIM[TASKS]=0 ;;
+            ControlGroup) SLICE_CG=${value:+/sys/fs/cgroup$value} ;;
+        esac
+    done < <(ctl show "$SLICE" -p MemoryMax -p MemorySwapMax -p CPUQuotaPerSecUSec -p IOWeight \
+        -p IOReadBandwidthMax -p IOWriteBandwidthMax -p TasksMax -p ControlGroup 2>/dev/null)
+}
+
+# systemd prints the quota as a time span per second: "1.500000s", "1min 3s", "800ms".
+cpu_percent() {
+    [[ $1 == infinity || -z $1 ]] && { echo 0; return; }
+    awk -v span="$1" -v n="$NCPU" 'BEGIN {
+        unit["min"] = 60; unit["s"] = 1; unit["ms"] = .001; unit["us"] = .000001
+        count = split(span, part, " ")
+        for (i = 1; i <= count; i++) { u = part[i]; gsub(/[0-9.]/, "", u); total += (part[i] + 0) * unit[u] }
+        printf "%d", total * 100 / n + .5 }'
+}
+
+# "/home/me 104857600"
+bandwidth_mib() { [[ $1 =~ \ ([0-9]+)$ ]] && bytes_to_mib "${BASH_REMATCH[1]}" || echo 0; }
+
+# ------------------------------------------------------------------ install
+
+need_systemd() {
+    [[ $(uname -s) == Linux ]] || die "this runs on the remote Linux host, not here"
+    [[ -f /sys/fs/cgroup/cgroup.controllers ]] || die "cgroup v2 is required"
+    export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$UID}
+    ctl show -p Version >/dev/null 2>&1 || die "no systemd user manager for $(id -un)"
+}
+
+install_guard() {
+    ((UID)) || die "run install as your normal user, not root"
+    need_systemd
+    local here bin=$HOME/.local/bin layouts=${ZELLIJ_CONFIG_DIR:-$HOME/.config/zellij}/layouts
+    here=$(dirname "$SELF")
+    mkdir -p "$bin" "$layouts" "$STATE_DIR"
+    [[ $SELF == "$bin/zellij-guard" ]] || install -m 755 "$SELF" "$bin/zellij-guard"
+    ln -sfn zellij-guard "$bin/zellij-guard-shell"
+    SELF=$bin/zellij-guard
+    [[ -f $here/host-guard.kdl ]] &&
+        sed "s|@BIN@|$bin/zellij-guard|" "$here/host-guard.kdl" >"$layouts/host-guard.kdl"
+
+    loginctl enable-linger 2>/dev/null || true
+    host_facts
+    if [[ ! -d $HOME/.config/systemd/user.control/$SLICE.d ]]; then
+        default_limits
+        local key
+        for key in "${ROWS[@]}"; do apply_limit "$key" || echo "warning: could not set ${LABEL[$key]}"; done
+    else
+        echo "Keeping the limits you already set."
+    fi
+
+    cat <<MSG
+Installed in $bin.
+
+1. Once, as root (lets your user limit CPU and IO, keeps panes alive after logout):
+     sudo $bin/zellij-guard root-setup $(id -un)
+   Then reboot the host, or limits on CPU and IO may stay inactive.
+
+2. Add to your Zellij config.kdl, then start a NEW session:
+     default_shell "$bin/zellij-guard-shell"
+
+3. Open the dashboard tab:
+     zellij action new-tab --layout host-guard --name guard
+MSG
+}
+
+root_setup() {
+    ((UID == 0)) || die "root-setup needs root"
+    local user=${1:-${SUDO_USER:-}}
+    id "$user" >/dev/null 2>&1 || die "usage: zellij-guard root-setup USER"
+    mkdir -p /etc/systemd/system/user@.service.d
+    printf '# Written by zellij-guard\n[Service]\nDelegate=cpu cpuset io memory pids\n' \
+        >/etc/systemd/system/user@.service.d/zellij-guard.conf
+    systemctl daemon-reload
+    loginctl enable-linger "$user"
+    echo "Delegation and lingering are set for $user. Reboot when convenient."
+}
+
+uninstall_guard() {
+    need_systemd
+    ctl revert "$SLICE"
+    rm -f "$HOME/.local/bin/zellij-guard-shell" "$HOME/.local/bin/zellij-guard" \
+        "${ZELLIJ_CONFIG_DIR:-$HOME/.config/zellij}/layouts/host-guard.kdl"
+    echo "Removed. Now delete the default_shell line from config.kdl: panes cannot open while it points here."
+    echo "Root part: sudo rm /etc/systemd/system/user@.service.d/zellij-guard.conf"
+}
+
+# ---------------------------------------------------------------- dashboard
+
+# The loop below reads /proc and /sys with bash builtins, because starting processes is what
+# stops working first on a starving host. Slower facts are collected every SLOW_EVERY ticks.
+readonly SLOW_EVERY=5
+R=$'\e[0m' B=$'\e[1m' DIM=$'\e[2m' RED=$'\e[31m' GRN=$'\e[32m' YEL=$'\e[33m' REV=$'\e[7m'
+
+# Sets PSI_some and PSI_full (10 s averages, whole percents) for cpu, memory or io.
+psi() {
+    local kind avg _
+    PSI_some=0 PSI_full=0
+    [[ -r /proc/pressure/$1 ]] || return
+    while read -r kind avg _; do
+        avg=${avg#avg10=}
+        printf -v "PSI_$kind" %d "${avg%.*}"
+    done </proc/pressure/$1
+}
+
+sample_fast() {
+    local key value _ user nice sys idle iowait irq soft steal total busy
+    while read -r key value _; do
+        case $key in
+            MemAvailable:) AVAIL_MIB=$((value / 1024)) ;;
+            SwapFree:) SWAP_USED_MIB=$((SWAP_MIB - value / 1024)) ;;
+        esac
+    done </proc/meminfo
+    read -r _ user nice sys idle iowait irq soft steal _ </proc/stat
+    total=$((user + nice + sys + idle + iowait + irq + soft + steal))
+    busy=$((total - idle - iowait))
+    local span=$((total - ${LAST_TOTAL:-0}))
+    ((span > 0)) || span=1
+    CPU_PCT=$(((busy - ${LAST_BUSY:-0}) * 100 / span))
+    STEAL_PCT=$(((steal - ${LAST_STEAL:-0}) * 100 / span))
+    LAST_TOTAL=$total LAST_BUSY=$busy LAST_STEAL=$steal
+    read -r LOAD1 LOAD5 LOAD15 _ </proc/loadavg
+    while read -r key value; do [[ $key == oom_kill ]] && OOM_TOTAL=$value; done </proc/vmstat
+    psi cpu; P_CPU=$PSI_some
+    psi memory; P_MEM=$PSI_some P_MEM_FULL=$PSI_full
+    psi io; P_IO=$PSI_some P_IO_FULL=$PSI_full
+}
+
+# A file of the slice's cgroup, or nothing when it or its controller is missing.
+cg() { CG=""; [[ -n ${SLICE_CG:-} && -r $SLICE_CG/$1 ]] && { read -r CG <"$SLICE_CG/$1" || true; }; }
+
+sample_slice() {
+    S_MEM="" S_SWAP="" S_CPU="" S_TASKS="" S_OOM=0
+    cg memory.current; [[ -n $CG ]] && S_MEM=$((CG / MIB))
+    cg memory.swap.current; [[ -n $CG ]] && S_SWAP=$((CG / MIB))
+    cg pids.current; S_TASKS=$CG
+    cg cpu.stat
+    local usec=${CG#usage_usec } now=${EPOCHREALTIME/./}
+    if [[ $usec =~ ^[0-9]+$ ]]; then
+        if [[ -n ${LAST_USEC:-} ]] && ((now > LAST_NOW && usec >= LAST_USEC)); then
+            S_CPU=$(((usec - LAST_USEC) * 100 / (now - LAST_NOW) / NCPU))
+        fi
+        LAST_USEC=$usec LAST_NOW=$now
+    fi
+    local key value
+    if [[ -n ${SLICE_CG:-} && -r $SLICE_CG/memory.events ]]; then
+        while read -r key value; do [[ $key == oom_kill ]] && S_OOM=$value; done <"$SLICE_CG/memory.events"
+    fi
+}
+
+# Count the Zellij servers' direct children (the panes) inside and outside of the slice.
+sample_coverage() {
+    local pid child group
+    GUARDED=0 UNGUARDED=0 UNGUARDED_PIDS=""
+    for pid in $(pgrep -u "$UID" -f 'zellij.* --server ' 2>/dev/null); do
+        for child in $(pgrep -P "$pid" 2>/dev/null); do
+            group=""
+            read -r group 2>/dev/null <"/proc/$child/cgroup" || continue
+            if [[ $group == */"$SLICE"/* ]]; then
+                ((GUARDED++))
+            # The dashboard is a pane too, and is outside on purpose.
+            elif [[ $child != "$$" ]]; then
+                ((UNGUARDED++))
+                UNGUARDED_PIDS+=" $child"
+            fi
+        done
+    done
+}
+
+sample_slow() {
+    read_limits
+    sample_coverage
+    TOP=$(ps -eo pid,user:12,pcpu,rss,stat,comm --sort=-rss --no-headers 2>/dev/null |
+        awk 'NR <= 5 { printf "  %7s %-12s %5s%% %7d MiB  %-4s %s\n", $1, $2, $3, $4 / 1024, $5, $6 }')
+    DISK=$(df -Ph / "$HOME" 2>/dev/null | awk 'NR > 1 && !seen[$1]++ { printf "%s %s used, %s free   ", $6, $5, $4 }')
+    SSH_COUNT=$(pgrep -c -u "$UID" '^sshd' 2>/dev/null)
+    # Reading the journal needs the adm or systemd-journal group; say so instead of "no drops".
+    if [[ " $(id -nG) " =~ \ (adm|systemd-journal|wheel|root)\  ]]; then
+        DROPS=$(timeout 5 journalctl -q --since -24h -n 2000 -o short -t sshd -t sshd-session 2>/dev/null |
+            grep -E 'Timeout, client not responding|Connection reset|Broken pipe|Connection timed out' | tail -n 3)
+        DROPS=${DROPS:-none in the last 24 h}
+    else
+        DROPS="unknown: $(id -un) may not read the journal. Fix: sudo usermod -aG systemd-journal $(id -un)"
+    fi
+    LINGER=no
+    [[ -e /var/lib/systemd/linger/$(id -un) ]] && LINGER=yes
+}
+
+# Whether the kernel holds the slice to a limit: reads the cgroup, not systemd's wishes.
+enforced() {
+    ((LIM[$1])) || { STATE="${DIM}off$R"; return; }
+    [[ -n ${SLICE_CG:-} && -d $SLICE_CG ]] || { STATE="${DIM}idle, no guarded pane yet$R"; return; }
+    local file
+    case $1 in
+        MEM) file=memory.max ;; SWAP) file=memory.swap.max ;; CPU) file=cpu.max ;;
+        IOW) file=io.weight ;; IOR | IOB) file=io.max ;; TASKS) file=pids.max ;;
+    esac
+    cg "$file"
+    if [[ $1 == IOW && -z $CG ]]; then cg io.bfq.weight; fi
+    local missing="${RED}NOT ENFORCED: run root-setup, then reboot$R"
+    if [[ -z $CG || $CG == max* ]]; then STATE=$missing
+    elif [[ $1 == IOR && ! $CG =~ rbps=[0-9] || $1 == IOB && ! $CG =~ wbps=[0-9] ]]; then STATE=$missing
+    elif [[ $1 == IOW && $IO_WEIGHT_WORKS == no ]]; then
+        STATE="${YEL}no effect: no disk uses bfq or io.cost; use disk max$R"
+    else STATE="${GRN}enforced$R"; fi
+}
+
+io_weight_support() {
+    local file line
+    IO_WEIGHT_WORKS=no
+    for file in /sys/block/*/queue/scheduler; do
+        [[ -r $file ]] && read -r line <"$file" && [[ $line == *"[bfq]"* ]] && IO_WEIGHT_WORKS=yes
+    done
+    [[ -r /sys/fs/cgroup/io.cost.qos ]] && grep -q 'enable=1' /sys/fs/cgroup/io.cost.qos && IO_WEIGHT_WORKS=yes
+}
+
+log_event() { printf '%(%F %T)T %s\n' -1 "$1" >>"$EVENTS"; }
+
+# This loop sleeps one second. Waking up much later means the host could not run a tiny
+# process, and sshd was in the same position.
+detect_stall() {
+    local now=${EPOCHREALTIME/./}
+    if [[ -n ${TICK_START:-} ]]; then
+        local late=$(((now - TICK_START) / 1000 - 1000))
+        ((late > 2000)) && log_event "HOST STALL ${late} ms: avail ${AVAIL_MIB} MiB, load $LOAD1, pressure cpu ${P_CPU}% mem ${P_MEM}% io ${P_IO}%"
+    fi
+    if [[ -n ${OOM_SEEN:-} ]] && ((OOM_TOTAL > OOM_SEEN)); then
+        log_event "OOM KILL x$((OOM_TOTAL - OOM_SEEN)) on the host, ${S_OOM:-0} inside the guard so far"
+    fi
+    OOM_SEEN=$OOM_TOTAL
+}
+
+bar() { # percent
+    local pct=$1 width=20 fill color=$GRN full='####################' none='....................'
+    ((pct > 100)) && pct=100
+    ((pct < 0)) && pct=0
+    ((pct >= 70)) && color=$YEL
+    ((pct >= 90)) && color=$RED
+    fill=$((pct * width / 100))
+    printf -v BAR '%s%s%s%s%s %3d%%' "$color" "${full:0:fill}" "$DIM" "${none:fill}" "$R" "$pct"
+}
+
+# Host-wide pressure includes the guarded panes. With RAM to spare, memory pressure means the
+# guard is holding them back, and the rest of the host is fine.
+verdict() {
+    local avail=$((AVAIL_MIB * 100 / RAM_MIB))
+    if ((avail < 5 || avail < 12 && P_MEM_FULL >= 20)); then
+        VERDICT="${RED}${B}CRITICAL: memory. SSH can freeze now.$R"
+    elif ((P_MEM >= 10 && LIM[MEM] && ${S_MEM:-0} * 100 >= LIM[MEM] * 90)); then
+        VERDICT="${YEL}${B}GUARD ACTIVE: guarded panes are at their RAM max, the host has room$R"
+    elif ((P_IO_FULL >= 40)); then VERDICT="${RED}${B}CRITICAL: disk IO is saturated$R"
+    elif ((P_CPU >= 60 || P_MEM >= 10 || P_IO >= 40 || avail < 12)); then VERDICT="${YEL}${B}UNDER PRESSURE$R"
+    else VERDICT="${GRN}${B}HEALTHY$R"; fi
+}
+
+usage_of() {
+    case $1 in
+        MEM) USED=${S_MEM:+$S_MEM MiB} ;; SWAP) USED=${S_SWAP:+$S_SWAP MiB} ;;
+        CPU) USED=${S_CPU:+$S_CPU%} ;; TASKS) USED=$S_TASKS ;; *) USED="" ;;
+    esac
+    USED=${USED:--}
+}
+
+shown_limit() {
+    local v=${LIM[$1]}
+    ((v)) || { SHOWN="no limit"; return; }
+    case $1 in
+        MEM | SWAP) SHOWN="$v MiB" ;; CPU) SHOWN="$v% of host" ;;
+        IOR | IOB) SHOWN="$v MiB/s" ;; *) SHOWN=$v ;;
+    esac
+}
+
+draw() {
+    local out="" line key i mark
+    add() { printf -v line "$@"; out+="$line"$'\e[K\n'; }
+    verdict
+    add '%sHOST%s  %s   %(%T)T' "$B" "$R" "$VERDICT" -1
+    bar "$CPU_PCT"; add '  CPU   %s   load %s %s %s on %d cores, steal %d%%' "$BAR" "$LOAD1" "$LOAD5" "$LOAD15" "$NCPU" "$STEAL_PCT"
+    bar $((100 - AVAIL_MIB * 100 / RAM_MIB)); add '  RAM   %s   %d of %d MiB available' "$BAR" "$AVAIL_MIB" "$RAM_MIB"
+    if ((SWAP_MIB)); then bar $((SWAP_USED_MIB * 100 / SWAP_MIB)); add '  Swap  %s   %d of %d MiB used' "$BAR" "$SWAP_USED_MIB" "$SWAP_MIB"
+    else add '  Swap  none'; fi
+    add '  Time lost waiting (10 s)   cpu %d%%   memory %d%%   io %d%%' "$P_CPU" "$P_MEM" "$P_IO"
+    add '  Disk  %s' "$DISK"
+    add ''
+    add '%sGUARDRAILS%s  shared by all guarded panes' "$B" "$R"
+    for i in "${!ROWS[@]}"; do
+        key=${ROWS[i]}
+        mark="  "; ((i == SEL)) && mark="$REV>$R "
+        usage_of "$key"; shown_limit "$key"; enforced "$key"
+        add '%s%-15s %-14s now %-11s %s' "$mark" "${LABEL[$key]}" "$SHOWN" "$USED" "$STATE"
+    done
+    if ((UNGUARDED)); then add '  Panes: %d guarded, %s%d NOT guarded%s (pid%s)' "$GUARDED" "$YEL" "$UNGUARDED" "$R" "$UNGUARDED_PIDS"
+    else add '  Panes: %d guarded, 0 unguarded' "$GUARDED"; fi
+    [[ $LINGER == yes ]] || add '  %sLingering is off: new panes start unguarded. Run root-setup.%s' "$RED" "$R"
+    add ''
+    add '%sSSH%s  %d sshd process(es) of yours. Dropped connections:' "$B" "$R" "${SSH_COUNT:-0}"
+    while IFS= read -r line; do out+="  ${line:0:COLS-3}"$'\e[K\n'; done <<<"$DROPS"
+    add ''
+    add '%sEVENTS%s  OOM kills since boot: %d, inside the guard: %d' "$B" "$R" "$OOM_TOTAL" "$S_OOM"
+    if [[ -s $EVENTS ]]; then
+        local -a events
+        mapfile -t events <"$EVENTS"
+        for line in "${events[@]: -4}"; do out+="  ${line:0:COLS-3}"$'\e[K\n'; done
+    else add '  no stall recorded while this tab was open'; fi
+    add ''
+    add '%sBIGGEST PROCESSES%s' "$B" "$R"
+    while IFS= read -r line; do out+="${line:0:COLS-1}"$'\e[K\n'; done <<<"$TOP"
+    add ''
+    add '%s up/down select   left/right change   0 no limit   d defaults   q quit %s  %s' "$REV" "$R" "$MESSAGE"
+
+    # Keep what fits, and always the key help on the last line.
+    local -a lines
+    mapfile -t lines <<<"${out%$'\n'}"
+    printf '\e[H'
+    if ((${#lines[@]} > ROWS_TTY)); then
+        printf '%s\n' "${lines[@]:0:ROWS_TTY-1}"
+        printf '%s' "${lines[-1]}"
+    else
+        printf '%s\n' "${lines[@]:0:${#lines[@]}-1}"
+        printf '%s\e[J' "${lines[-1]}"
+    fi
+}
+
+change_limit() { # key, direction
+    local key=$1 dir=$2 v=${LIM[$1]} step max
+    case $key in
+        MEM) step=$((RAM_MIB / 20)) max=$((RAM_MIB * 95 / 100)) ;;
+        SWAP) step=$((SWAP_MIB / 10)) max=$SWAP_MIB
+              ((SWAP_MIB)) || { MESSAGE="this host has no swap"; return; } ;;
+        CPU) step=5 max=95 ;;
+        IOW) step=5 max=100 ;;
+        IOR | IOB) step=10 max=10000 ;;
+        TASKS) step=512 max=32768 ;;
+    esac
+    ((step)) || step=1
+    # Coming from "no limit", lowering starts at the top and bandwidth starts at 100 MiB/s.
+    if ((v == 0)); then
+        v=$max
+        [[ $key == IO[RB] ]] && v=100
+    else
+        v=$((v + dir * step))
+        ((v < step)) && v=$step
+        ((v > max)) && v=$max
+    fi
+    set_limit "$key" "$v"
+}
+
+set_limit() {
+    local old=${LIM[$1]} error
+    LIM[$1]=$2
+    if error=$(apply_limit "$1" 2>&1); then
+        MESSAGE="${LABEL[$1]} applied and saved"
+    else
+        LIM[$1]=$old
+        MESSAGE="${RED}failed: ${error:0:60}$R"
+    fi
+}
+
+handle_key() {
+    local key=$1 rest=""
+    if [[ $key == $'\e' ]]; then
+        read -rsn2 -t 0.05 rest
+        key+=$rest
+    fi
+    case $key in
+        $'\e[A' | $'\eOA' | k) SEL=$(((SEL + ${#ROWS[@]} - 1) % ${#ROWS[@]})) ;;
+        $'\e[B' | $'\eOB' | j) SEL=$(((SEL + 1) % ${#ROWS[@]})) ;;
+        $'\e[C' | $'\eOC' | l) change_limit "${ROWS[SEL]}" 1 ;;
+        $'\e[D' | $'\eOD' | h) change_limit "${ROWS[SEL]}" -1 ;;
+        0) set_limit "${ROWS[SEL]}" 0 ;;
+        d) local row
+           default_limits
+           for row in "${ROWS[@]}"; do set_limit "$row" "${LIM[$row]}"; done ;;
+        q) exit 0 ;;
+    esac
+}
+
+dashboard() {
+    [[ ${BASH_VERSINFO[0]} -ge 5 ]] || die "bash 5 or later is required"
+    [[ -t 0 && -t 1 ]] || die "the dashboard needs a terminal"
+    need_systemd
+    mkdir -p "$STATE_DIR"
+    if [[ -f $EVENTS ]] && (($(wc -l <"$EVENTS") > 1000)); then
+        tail -n 200 "$EVENTS" >"$EVENTS.new" && mv "$EVENTS.new" "$EVENTS"
+    fi
+    host_facts
+    io_weight_support
+    SEL=0 MESSAGE="" SLICE_CG=""
+    for key in "${ROWS[@]}"; do LIM[$key]=0; done
+    trap 'printf "\e[?7h\e[?25h\e[?1049l"' EXIT
+    trap 'exit 0' INT TERM HUP
+    resize() { read -r ROWS_TTY COLS < <(stty size); }
+    # Only raise a flag here: a `read` inside the trap would cancel the timeout of the `read -t`
+    # it interrupts, and freeze the dashboard.
+    trap 'RESIZED=1' WINCH
+    RESIZED=1
+    printf '\e[?1049h\e[?25l\e[?7l'
+
+    local tick=0 key
+    while :; do
+        ((RESIZED)) && { RESIZED=0; resize; printf '\e[2J'; }
+        sample_fast
+        sample_slice
+        detect_stall # before the slow samples, which would count as lateness
+        ((tick % SLOW_EVERY == 0)) && sample_slow
+        draw
+        ((tick++))
+        TICK_START=${EPOCHREALTIME/./}
+        if read -rsn1 -t 1 key; then
+            handle_key "$key"
+            TICK_START=""
+        fi
+    done
+}
+
+case $(basename "$0") in
+    zellij-guard-shell) pane_shell ;;
+esac
+case ${1:-dashboard} in
+    dashboard) dashboard ;;
+    install) install_guard ;;
+    root-setup) root_setup "${2:-}" ;;
+    uninstall) uninstall_guard ;;
+    run) shift
+         (($#)) || die "usage: zellij-guard run COMMAND [ARGS]"
+         need_systemd
+         exec systemd-run --user --scope --quiet --collect --slice="$SLICE" -- "$@" ;;
+    *) echo "usage: zellij-guard [dashboard | install | uninstall | run COMMAND | root-setup USER]"; exit 2 ;;
+esac
